@@ -8,6 +8,36 @@ import os.log
 enum DockArrivalHeuristics {
     static let temporaryFullAccuracyPurposeKey = "DockArrivalPreciseLocation"
 
+    struct StartDockVisit: Codable {
+        let arrivedAt: Date
+        var notificationHandled = false
+        private var firstOutsideAt: Date?
+        private var lastFixAt: Date?
+
+        // After a relaunch, require fresh departure evidence for the saved visit.
+        private enum CodingKeys: CodingKey { case arrivedAt, notificationHandled }
+
+        init(arrivedAt: Date) { self.arrivedAt = arrivedAt }
+
+        mutating func confirmsDeparture(at timestamp: Date, compensatedDistance: CLLocationDistance,
+                                        arrivalThreshold: CLLocationDistance) -> Bool {
+            guard timestamp > (lastFixAt ?? arrivedAt) else { return false }
+            lastFixAt = timestamp
+            guard compensatedDistance > arrivalThreshold + LiveActivityArrivalSettings.confirmationResetHysteresisMeters else {
+                firstOutsideAt = nil
+                return false
+            }
+            if let firstOutsideAt {
+                let interval = timestamp.timeIntervalSince(firstOutsideAt)
+                if interval <= LiveActivityArrivalSettings.confirmationTimeoutSeconds {
+                    return interval >= LiveActivityArrivalSettings.journeyStartConfirmationDwellTimeSeconds
+                }
+            }
+            firstOutsideAt = timestamp
+            return false
+        }
+    }
+
     struct ArrivalEvidence: Equatable {
         let startedAt: Date
         let lastQualifyingAt: Date
@@ -342,6 +372,7 @@ final class DockArrivalMonitoringService: NSObject {
         let scheduledJourneyPhase: ScheduledJourney.ActiveRun.Phase?
         let adHocJourneyId: String?
         let scheduledDestinationDock: ScheduledJourneyDock?
+        let startDockVisit: DockArrivalHeuristics.StartDockVisit?
     }
 
     private struct PendingArrivalEvent: Codable, Equatable {
@@ -371,6 +402,7 @@ final class DockArrivalMonitoringService: NSObject {
     private var lastRoutineLocationLogAt: Date?
     private var lastLocalRoutineLocationLogAt: Date?
     private var arrivalEvidence: DockArrivalHeuristics.ArrivalEvidence?
+    private var startDockVisit: DockArrivalHeuristics.StartDockVisit?
     private var trackingMode: TrackingMode = .passiveRegion
     private var hasConfiguredMonitoringThisProcess = false
     private var configuredAuthorizationStatus: CLAuthorizationStatus?
@@ -482,11 +514,13 @@ final class DockArrivalMonitoringService: NSObject {
             latitude: bikePoint.lat,
             longitude: bikePoint.lon
         )
-        let isReusingConfiguredSession = hasConfiguredMonitoringThisProcess &&
-            monitoredDock?.hasSameTarget(as: dock) == true &&
+        let sameJourney = monitoredDock?.hasSameTarget(as: dock) == true &&
             self.scheduledJourneyId == scheduledJourneyId &&
             self.scheduledJourneyPhase == phase &&
             self.adHocJourneyId == adHocJourneyId
+
+        let isReusingConfiguredSession = hasConfiguredMonitoringThisProcess && sameJourney
+        if !sameJourney { startDockVisit = nil }
 
         self.scheduledJourneyId = scheduledJourneyId
         self.scheduledJourneyPhase = phase
@@ -687,6 +721,7 @@ final class DockArrivalMonitoringService: NSObject {
         innerRegionIsInside = false
         hasRequestedTemporaryFullAccuracyThisSession = false
         if !preserveDock {
+            startDockVisit = nil
             monitoredDock = nil
             scheduledJourneyId = nil
             scheduledJourneyPhase = nil
@@ -780,7 +815,8 @@ final class DockArrivalMonitoringService: NSObject {
             scheduledJourneyId: scheduledJourneyId,
             scheduledJourneyPhase: scheduledJourneyPhase,
             adHocJourneyId: adHocJourneyId,
-            scheduledDestinationDock: scheduledDestinationDock
+            scheduledDestinationDock: scheduledDestinationDock,
+            startDockVisit: startDockVisit
         )
         guard let data = try? encoder.encode(state) else { return }
         AppConstants.UserDefaults.sharedDefaults.set(data, forKey: monitoredDockStorageKey)
@@ -797,6 +833,7 @@ final class DockArrivalMonitoringService: NSObject {
             scheduledJourneyPhase = state.scheduledJourneyPhase
             adHocJourneyId = state.adHocJourneyId
             scheduledDestinationDock = state.scheduledDestinationDock
+            startDockVisit = state.startDockVisit
             return state.dock
         }
 
@@ -1327,6 +1364,13 @@ final class DockArrivalMonitoringService: NSObject {
 
         guard shouldAttemptArrival(for: location, policy: arrivalPolicy) else { return }
 
+        if startDockVisit != nil {
+            guard startDockVisit?.confirmsDeparture(at: location.timestamp, compensatedDistance: compensatedDistance,
+                                                    arrivalThreshold: arrivalDistanceThreshold) == true else { return }
+            handleConfirmedDockEvent(for: dock, at: location.timestamp, departedVisit: startDockVisit)
+            return
+        }
+
         let previousEvidence = arrivalEvidence
         let decision = DockArrivalHeuristics.evaluateArrivalEvidence(
             existingEvidence: previousEvidence,
@@ -1374,7 +1418,6 @@ final class DockArrivalMonitoringService: NSObject {
             arrivalEvidence = nil
         }
 
-        isSendingArrivalRequest = true
         logLocationEvent(
             "arrival_threshold_met",
             dock: dock,
@@ -1390,6 +1433,12 @@ final class DockArrivalMonitoringService: NSObject {
             ]
         )
 
+        handleConfirmedDockEvent(for: dock, at: location.timestamp, departedVisit: nil)
+    }
+
+    private func handleConfirmedDockEvent(for dock: MonitoredDock, at timestamp: Date,
+                                          departedVisit: DockArrivalHeuristics.StartDockVisit?) {
+        isSendingArrivalRequest = true
         // Register a background task token *before* dispatching async work.
         // The token inside postJSON only activates once the Task body runs —
         // without this outer token, iOS could suspend the app in the window
@@ -1401,41 +1450,44 @@ final class DockArrivalMonitoringService: NSObject {
             outerTaskId = .invalid
         }
 
-        Task {
-            await notifyServerOfArrival(for: dock)
-            await MainActor.run {
-                guard outerTaskId != .invalid else { return }
-                UIApplication.shared.endBackgroundTask(outerTaskId)
-                outerTaskId = .invalid
+        Task { @MainActor in
+            if let departedVisit {
+                if startDockVisit?.arrivedAt == departedVisit.arrivedAt, let destination = scheduledDestinationDock {
+                    let journeyId = scheduledJourneyId
+                    let adHocId = adHocJourneyId
+                    stopMonitoring(reason: "scheduled_start_departure")
+                    await LiveActivityService.shared.transitionScheduledJourneyToEndDock(
+                        journeyId: journeyId, adHocJourneyId: adHocId, endDock: destination,
+                        delaySeconds: 0, transitionSource: "departure",
+                        arrivalNotificationHandled: departedVisit.notificationHandled
+                    )
+                }
+            } else {
+                await notifyServerOfArrival(for: dock, at: timestamp)
             }
+            guard outerTaskId != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(outerTaskId)
+            outerTaskId = .invalid
         }
     }
 
     @discardableResult
-    private func notifyServerOfArrival(for dock: MonitoredDock) async -> Bool {
+    private func notifyServerOfArrival(for dock: MonitoredDock, at timestamp: Date = Date()) async -> Bool {
         if scheduledJourneyPhase == .start,
            let scheduledDestinationDock,
            (scheduledJourneyId != nil || adHocJourneyId != nil) {
-            let startArrivalScheduledJourneyId = scheduledJourneyId
-            let startArrivalAdHocJourneyId = adHocJourneyId
-            let destinationDock = scheduledDestinationDock
-
-            logger.info("Scheduled journey start dock reached; transitioning to end dock")
-            logLocationEvent(
-                "scheduled_start_arrival",
-                dock: dock,
-                message: "Start dock reached; transitioning scheduled journey to destination dock"
-            )
-            let arrivalNotificationHandled = await sendScheduledStartArrivalNotification(for: dock, destination: destinationDock)
-            stopMonitoring(reason: "scheduled_start_arrival")
-            await LiveActivityService.shared.transitionScheduledJourneyToEndDock(
-                journeyId: startArrivalScheduledJourneyId,
-                adHocJourneyId: startArrivalAdHocJourneyId,
-                endDock: destinationDock,
-                delaySeconds: 0,
-                transitionSource: "arrival",
-                arrivalNotificationHandled: arrivalNotificationHandled
-            )
+            guard startDockVisit == nil, let monitoredDock, monitoredDock.dockId == dock.dockId else {
+                isSendingArrivalRequest = false
+                return false
+            }
+            startDockVisit = .init(arrivedAt: timestamp)
+            persistMonitoringState(for: monitoredDock)
+            logLocationEvent("scheduled_start_arrival", dock: dock, message: "Waiting for departure from start dock")
+            let handled = await sendScheduledStartArrivalNotification(for: dock, destination: scheduledDestinationDock)
+            guard startDockVisit?.arrivedAt == timestamp else { return false }
+            startDockVisit?.notificationHandled = handled
+            persistMonitoringState(for: monitoredDock)
+            isSendingArrivalRequest = false
             return true
         }
 

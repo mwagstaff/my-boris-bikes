@@ -12,6 +12,33 @@ import CoreLocation
 
 struct BikeSpot_LondonTests {
 
+    @Test func startDockVisitRequiresSustainedDeparture() throws {
+        let arrival = Date()
+        var visit = DockArrivalHeuristics.StartDockVisit(arrivedAt: arrival)
+        func departed(_ seconds: TimeInterval, distance: Double, accuracy: Double = 5) -> Bool {
+            visit.confirmsDeparture(at: arrival.addingTimeInterval(seconds),
+                                    compensatedDistance: DockArrivalHeuristics.compensatedDistance(
+                                        from: distance, horizontalAccuracy: accuracy),
+                                    arrivalThreshold: 50)
+        }
+
+        #expect(!departed(0, distance: 100))
+        #expect(!departed(10, distance: 15))
+        #expect(!departed(20, distance: 100))
+        #expect(!departed(24, distance: 90, accuracy: 30))
+        #expect(!departed(30, distance: 100))
+        #expect(!departed(65, distance: 110))
+        visit.notificationHandled = true
+        visit = try JSONDecoder().decode(DockArrivalHeuristics.StartDockVisit.self,
+                                          from: JSONEncoder().encode(visit))
+        #expect(visit.notificationHandled)
+        #expect(visit.arrivedAt == arrival)
+        #expect(!departed(70, distance: 110))
+        #expect(!departed(70, distance: 110))
+        #expect(!departed(71, distance: 110))
+        #expect(departed(73, distance: 120))
+    }
+
     @Test func testBikePointModel() async throws {
         let properties = [
             try property(key: "Installed", value: "true"),

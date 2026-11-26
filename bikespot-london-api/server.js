@@ -4072,8 +4072,7 @@ app.post("/scheduled-journeys/:id/phase", async (req, res) => {
   const journeyId = req.params.id;
   const phase = req.body?.phase === "end" ? "end" : req.body?.phase === "start" ? "start" : null;
   const transitionSource =
-    req.body?.transitionSource === "arrival" ? "arrival" :
-      req.body?.transitionSource === "manual" ? "manual" : null;
+    ["arrival", "departure", "manual"].includes(req.body?.transitionSource) ? req.body.transitionSource : null;
   if (!deviceId || !ObjectId.isValid(journeyId) || !phase) {
     return res.status(400).json({ error: "Missing deviceId, phase, or invalid journey id" });
   }
