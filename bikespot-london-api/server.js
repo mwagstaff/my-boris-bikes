@@ -986,7 +986,32 @@ function arrivalDeviceFingerprint(deviceToken) {
   return crypto.createHash("sha256").update(deviceToken).digest("hex");
 }
 
-function saveArrivalReceipt(eventId, dockId, deviceToken, response) {
+function persistArrivalReceipts() {
+  fs.writeFileSync(ARRIVAL_RECEIPTS_PATH, JSON.stringify(Array.from(arrivalReceipts.entries()), null, 2));
+}
+
+// A completed ride no longer polls for bikes. Keep only its exact APNs token
+// until the actionable arrival card expires, including across server restarts.
+function scheduleReturnDismissal(receipt) {
+  const dismissal = receipt.returnDismissal;
+  if (!dismissal) return;
+  const deliver = async () => {
+    try {
+      await sendApnsPush(dismissal.token, { standardBikes: 0, eBikes: 0, emptySpaces: 0 }, "end", dismissal.buildType);
+    } catch (err) {
+      if (!isApnsTokenInvalidError(err) && Date.now() - receipt.storedAt < ARRIVAL_RECEIPT_TTL_MS) {
+        setTimeout(deliver, 60_000).unref();
+        return;
+      }
+    }
+    delete receipt.returnDismissal;
+    try { persistArrivalReceipts(); }
+    catch (err) { logger.warn(`Could not persist return dismissal: ${err.message}`); }
+  };
+  setTimeout(deliver, Math.max(0, dismissal.at - Date.now())).unref();
+}
+
+function saveArrivalReceipt(eventId, dockId, deviceToken, response, returnDismissal) {
   try {
     pruneArrivalReceipts();
     arrivalReceipts.set(eventId, {
@@ -994,17 +1019,17 @@ function saveArrivalReceipt(eventId, dockId, deviceToken, response) {
       deviceFingerprint: arrivalDeviceFingerprint(deviceToken),
       response,
       storedAt: Date.now(),
+      returnDismissal,
     });
-    fs.writeFileSync(
-      ARRIVAL_RECEIPTS_PATH,
-      JSON.stringify(Array.from(arrivalReceipts.entries()), null, 2)
-    );
+    scheduleReturnDismissal(arrivalReceipts.get(eventId));
+    persistArrivalReceipts();
   } catch (err) {
     logger.warn(`Could not save arrival receipt: ${err.message}`);
   }
 }
 
 loadArrivalReceipts();
+for (const receipt of arrivalReceipts.values()) scheduleReturnDismissal(receipt);
 
 // ── Complication Refresh Tokens ───────────────────────────────────────
 // Regular APNs device tokens registered to receive silent background refresh pushes.
@@ -2609,7 +2634,7 @@ async function sendEndPushForSession(pushToken, session, lastData) {
   }
 }
 
-async function endTrackedSessionsForDock(dockId, matcher, reason) {
+async function endTrackedSessionsForDock(dockId, matcher, reason, deferredToken = null) {
   const poller = dockPollers.get(dockId);
   if (!poller) {
     return { endedCount: 0, remainingCount: 0 };
@@ -2635,7 +2660,7 @@ async function endTrackedSessionsForDock(dockId, matcher, reason) {
 
   for (const [pushToken, session] of matchingSessions) {
     try {
-      await sendEndPushForSession(pushToken, session, lastData);
+      if (pushToken !== deferredToken) await sendEndPushForSession(pushToken, session, lastData);
     } catch (err) {
       logger.error(`Failed to send end push:`, err.message);
     }
@@ -4845,6 +4870,7 @@ app.post("/live-activity/arrive", async (req, res) => {
     for (const [pushToken, session] of poller.tokens) {
       if (session.deviceToken !== deviceToken) continue;
       if (requestedPushToken && pushToken !== requestedPushToken) continue;
+      if (req.body.completedJourneyId && req.body.completedJourneyId !== (session.scheduledJourneyId || session.adHocJourneyId)) continue;
       fallbackSessions.push([pushToken, session]);
       if (requestedBuildType && session.buildType !== requestedBuildType) continue;
       matchingSessions.push([pushToken, session]);
@@ -4912,12 +4938,21 @@ app.post("/live-activity/arrive", async (req, res) => {
     }
   }
 
+  const deadline = req.body.returnOfferExpiresAt;
+  const retain = arrivalEventId && req.body.completedJourneyId && effectiveSessions.length === 1 &&
+    Number.isSafeInteger(deadline) && deadline * 1000 > Date.now();
+  const returnDismissal = retain ? {
+    token: effectiveSessions[0][0],
+    buildType: effectiveSessions[0][1].buildType,
+    at: Math.min(deadline * 1000, Date.now() + 30 * 60_000),
+  } : undefined;
   const { endedCount, remainingCount } =
     matchedPushTokens.size > 0
       ? await endTrackedSessionsForDock(
           dockId,
           (pushToken) => matchedPushTokens.has(pushToken),
-          "arrival"
+          "arrival",
+          returnDismissal?.token
         )
       : { endedCount: 0, remainingCount: poller?.tokens.size ?? 0 };
 
@@ -4950,7 +4985,7 @@ app.post("/live-activity/arrive", async (req, res) => {
   };
 
   if (arrivalEventId && endedCount > 0) {
-    saveArrivalReceipt(arrivalEventId, dockId, deviceToken, responseBody);
+    saveArrivalReceipt(arrivalEventId, dockId, deviceToken, responseBody, returnDismissal);
   }
 
   res.json(responseBody);

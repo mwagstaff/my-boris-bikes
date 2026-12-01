@@ -105,7 +105,8 @@ class MapViewModel {
         store.$snapshot.sink { [weak self] snapshot in
             guard let self,
                   let processed = Self.processFetchedBikePoints(snapshot.allBikePoints,
-                    savedAt: snapshot.oldestCheck(for: Array(snapshot.bikePointsByID.keys))) else { return }
+                    savedAt: snapshot.oldestCheck(for: Array(snapshot.bikePointsByID.keys)),
+                    tflDataStaleWarning: snapshot.tflDataStaleWarning) else { return }
             self.applyFreshProcessedMapData(processed)
         }.store(in: &cancellables)
         store.$isRefreshing.sink { [weak self] refreshing in
@@ -322,7 +323,8 @@ class MapViewModel {
 
     private static func processFetchedBikePoints(
         _ bikePoints: [BikePoint],
-        savedAt: Date?
+        savedAt: Date?,
+        tflDataStaleWarning: String?
     ) -> ProcessedMapData? {
         let installedBikePoints = bikePoints.filter(\.isInstalled)
         guard !installedBikePoints.isEmpty else { return nil }
@@ -342,30 +344,12 @@ class MapViewModel {
             )
         }
 
-        let tflDataStaleWarning = detectTflApiStaleness(installedBikePoints, fetchedAt: savedAt ?? Date())
-
         return ProcessedMapData(
             bikePointsByID: bikePointsByID,
             summaries: summaries,
             savedAt: savedAt,
             tflDataStaleWarning: tflDataStaleWarning
         )
-    }
-
-    /// Returns a warning string when nearly all docks have old availability timestamps,
-    /// indicating a TfL feed-wide stale data issue rather than normal per-dock variance.
-    private static func detectTflApiStaleness(_ bikePoints: [BikePoint], fetchedAt: Date) -> String? {
-        let staleRatio = BikePoint.staleAvailabilityDataRatio(
-            in: bikePoints,
-            fetchedAt: fetchedAt,
-            staleAfter: AppConstants.App.tflApiStalenessThreshold
-        )
-        guard let staleRatio,
-              staleRatio >= AppConstants.App.tflApiStaleDockWarningRatio else {
-            return nil
-        }
-
-        return "Warning: TfL bike data may be out of date"
     }
 
 }

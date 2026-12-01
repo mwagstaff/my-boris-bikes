@@ -6,6 +6,7 @@
 //
 
 import ActivityKit
+import AppIntents
 import WidgetKit
 import SwiftUI
 
@@ -925,6 +926,39 @@ private struct CompactDonutView: View {
     }
 }
 
+private struct ReturnJourneyCard: View {
+    let offer: ReturnJourneyOffer
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Arrived at \(LiveActivityDockNames.alias(for: offer.pickup.id, fallback: nil) ?? offer.pickup.name)")
+                .font(.headline)
+                .lineLimit(2)
+            HStack {
+                if offer.expiresAt > Date() {
+                    Link(destination: URL(string: "myborisbikes://return-journey")!.appendingPathComponent(offer.activityID)) {
+                        Text("Start return journey")
+                            .font(.subheadline.bold())
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .foregroundStyle(.white)
+                            .background(Color(red: 0.77, green: 0, blue: 0), in: Capsule())
+                    }
+                    .accessibilityHint("Ride back to \(offer.destination.name)")
+                }
+                Spacer()
+                Button(intent: CloseReturnJourneyIntent(activityID: offer.activityID)) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close journey")
+            }
+        }
+    }
+}
+
 // MARK: - Live Activity Widget
 
 @available(iOS 18.0, *)
@@ -935,55 +969,67 @@ struct BikeSpot_London_WidgetLiveActivity: Widget {
 
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: DockActivityAttributes.self) { context in
-            DockLiveActivityView(
-                attributes: context.attributes,
-                state: context.state,
-                isStale: context.isStale
-            )
-            .activitySystemActionForegroundColor(Color.primary)
+            if let offer = context.state.returnOffer ?? ReturnJourneyOffer.current(for: context.activityID) {
+                ReturnJourneyCard(offer: offer)
+                    .padding()
+                    .foregroundStyle(.white)
+                    .activityBackgroundTint(.black)
+            } else {
+                DockLiveActivityView(attributes: context.attributes, state: context.state, isStale: context.isStale)
+                    .activitySystemActionForegroundColor(Color.primary)
+            }
         } dynamicIsland: { context in
-            DynamicIsland {
+            let offer = context.state.returnOffer ?? ReturnJourneyOffer.current(for: context.activityID)
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    ExpandedLeadingView(attributes: context.attributes, state: context.state)
+                    if offer == nil { ExpandedLeadingView(attributes: context.attributes, state: context.state) }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    PrimaryDisplayText(
-                        attributes: context.attributes,
-                        state: context.state,
-                        fontSize: 20,
-                        fontWeight: .bold,
-                        isStale: context.isStale
-                    )
+                    if offer == nil {
+                        PrimaryDisplayText(
+                            attributes: context.attributes,
+                            state: context.state,
+                            fontSize: 20,
+                            fontWeight: .bold,
+                            isStale: context.isStale
+                        )
+                    }
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    HStack(spacing: 12) {
-                        ExpandedBottomView(attributes: context.attributes, state: context.state)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        if activeJourneyPhase(attributes: context.attributes, state: context.state) == "start",
-                           let destination = LiveActivityDockNames.destination(context.state.destinationAvailability, officialName: context.attributes.destinationDockName) {
-                            JourneyDestinationSummary(destination: destination, isStale: context.isStale)
-                                .frame(maxWidth: .infinity, alignment: .trailing)
+                    if let offer {
+                        ReturnJourneyCard(offer: offer)
+                    } else {
+                        HStack(spacing: 12) {
+                            ExpandedBottomView(attributes: context.attributes, state: context.state)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if activeJourneyPhase(attributes: context.attributes, state: context.state) == "start",
+                               let destination = LiveActivityDockNames.destination(context.state.destinationAvailability, officialName: context.attributes.destinationDockName) {
+                                JourneyDestinationSummary(destination: destination, isStale: context.isStale)
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
+                            }
                         }
                     }
                 }
             } compactLeading: {
-                CompactDonutView(attributes: context.attributes, state: context.state)
+                if offer != nil {
+                    Image(systemName: "checkmark")
+                } else {
+                    CompactDonutView(attributes: context.attributes, state: context.state)
+                }
             } compactTrailing: {
-                PrimaryDisplayText(
-                    attributes: context.attributes,
-                    state: context.state,
-                    fontSize: 14,
-                    fontWeight: .bold,
-                    isStale: context.isStale
-                )
+                if offer != nil {
+                    Image(systemName: "bicycle")
+                } else {
+                    PrimaryDisplayText(attributes: context.attributes, state: context.state,
+                                       fontSize: 14, fontWeight: .bold, isStale: context.isStale)
+                }
             } minimal: {
-                PrimaryDisplayText(
-                    attributes: context.attributes,
-                    state: context.state,
-                    fontSize: 12,
-                    fontWeight: .bold,
-                    isStale: context.isStale
-                )
+                if offer != nil {
+                    Image(systemName: "checkmark")
+                } else {
+                    PrimaryDisplayText(attributes: context.attributes, state: context.state,
+                                       fontSize: 12, fontWeight: .bold, isStale: context.isStale)
+                }
             }
             .widgetURL(appLaunchURL)
         }

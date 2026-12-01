@@ -6,7 +6,7 @@ import CoreLocation
 class HomeViewModel: BaseViewModel {
     @Published var favoriteBikePoints: [BikePoint] = []
     @Published var allBikePoints: [BikePoint] = []
-    @Published var lastUpdateTime: Date?
+    @Published var checkedAtByID: [String: Date] = [:]
     @Published var tflDataStaleWarning: String?
     private var favoritesService: FavoritesService?
     private var locationService: LocationService?
@@ -60,11 +60,8 @@ class HomeViewModel: BaseViewModel {
         allBikePoints = snapshot.allBikePoints.filter(\.isInstalled)
         let ids = favoriteIDs ?? favoritesService?.favorites.map(\.id) ?? []
         favoriteBikePoints = sortBikePoints(ids.compactMap { snapshot.bikePointsByID[$0] })
-        lastUpdateTime = snapshot.oldestCheck(for: Array(snapshot.bikePointsByID.keys))
-        let staleRatio = BikePoint.staleAvailabilityDataRatio(in: allBikePoints, fetchedAt: Date(),
-            staleAfter: AppConstants.App.tflApiStalenessThreshold)
-        tflDataStaleWarning = (staleRatio ?? 0) >= AppConstants.App.tflApiStaleDockWarningRatio
-            ? "Warning: TfL bike data may be out of date" : nil
+        checkedAtByID = snapshot.checkedAtByID
+        tflDataStaleWarning = snapshot.tflDataStaleWarning
         updateWidgetData(favoriteBikePoints)
     }
 

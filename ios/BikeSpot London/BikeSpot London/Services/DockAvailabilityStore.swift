@@ -34,6 +34,7 @@ final class DockAvailabilityStore: ObservableObject {
         var bikePointsByID: [String: BikePoint] = [:]
         var checkedAtByID: [String: Date] = [:]
         var directoryCheckedAt: Date?
+        var tflDataStaleWarning: String?
 
         var allBikePoints: [BikePoint] { bikePointsByID.values.sorted { $0.id < $1.id } }
 
@@ -49,6 +50,8 @@ final class DockAvailabilityStore: ObservableObject {
     private var requests: [String: AnyCancellable] = [:]
     private var pendingRequests: Set<String> = []
     private var lastAttempts: [String: Date] = [:]
+    private var newestDirectoryModification: Date?
+    private var firstObservedAt: Date?
     private var timer: Timer?
     private var networkObservation: AnyCancellable?
     private var isActive = false
@@ -118,8 +121,9 @@ final class DockAvailabilityStore: ObservableObject {
     }
 
     func isStale(at date: Date, dockIDs: [String]? = nil) -> Bool {
+        if dockIDs?.isEmpty == true { return false }
         let checkedAt = dockIDs.map { snapshot.oldestCheck(for: $0) } ?? lastUpdateTime
-        return checkedAt.map { date.timeIntervalSince($0) >= AppConstants.App.refreshInterval } ?? true
+        return checkedAt.map { date.timeIntervalSince($0) >= AppConstants.App.staleDataWarningThreshold } ?? true
     }
 
     /// Coalesce callers across tabs. A selected-dock request never cancels a
@@ -202,6 +206,20 @@ final class DockAvailabilityStore: ObservableObject {
             acceptedIDs.insert(point.id)
         }
         if directory, !points.isEmpty {
+            if checkedAt > (next.directoryCheckedAt ?? .distantPast) {
+                let newest = points.lazy.filter(\.isInstalled).compactMap(\.availabilityDataModifiedAt).max()
+                if let newest, let previous = newestDirectoryModification, newest <= previous,
+                   let firstObservedAt {
+                    if checkedAt.timeIntervalSince(firstObservedAt) >= AppConstants.App.refreshInterval,
+                       checkedAt.timeIntervalSince(previous) >= AppConstants.App.tflApiStalenessThreshold {
+                        next.tflDataStaleWarning = "Warning: TfL bike data may be out of date"
+                    }
+                } else {
+                    newestDirectoryModification = newest
+                    firstObservedAt = checkedAt
+                    next.tflDataStaleWarning = nil
+                }
+            }
             next.directoryCheckedAt = max(next.directoryCheckedAt ?? .distantPast, checkedAt)
         }
         for (id, counts) in pushedCounts {

@@ -164,7 +164,9 @@ struct DockAvailabilityStoreTests {
         store.refresh()
         #expect(calls == 0)
         date = old.addingTimeInterval(30)
-        #expect(store.isStale(at: date))
+        #expect(!store.isStale(at: date))
+        #expect(store.isStale(at: old.addingTimeInterval(120)))
+        #expect(!store.isStale(at: fresh, dockIDs: []))
         store.refresh()
         store.refresh()
         #expect(calls == 1)
@@ -172,6 +174,23 @@ struct DockAvailabilityStoreTests {
         store.refresh()
         #expect(calls == 2)
         #expect(!store.isRefreshing)
+    }
+
+    @Test func feedWarningRequiresRepeatedDirectoryChecksAndClearsOnProgress() {
+        let quiet = point("start", bikes: 1, modified: old)
+        let store = DockAvailabilityStore(cachedBikePoints: [quiet], cachedAt: old,
+            fetchDirectory: { failure() }, fetchDock: { _ in failure() })
+        #expect(store.snapshot.tflDataStaleWarning == nil)
+        store.accept([quiet], checkedAt: fresh, directory: true)
+        store.accept([quiet], checkedAt: fresh.addingTimeInterval(30))
+        #expect(store.snapshot.tflDataStaleWarning == nil)
+        store.accept([quiet], checkedAt: fresh.addingTimeInterval(30), directory: true)
+        #expect(store.snapshot.tflDataStaleWarning != nil)
+        let advancing = point("other", bikes: 3, modified: old.addingTimeInterval(10))
+        store.accept([quiet, advancing], checkedAt: fresh.addingTimeInterval(60), directory: true)
+        #expect(store.snapshot.tflDataStaleWarning == nil)
+        store.accept([quiet], checkedAt: fresh.addingTimeInterval(10), directory: true)
+        #expect(store.snapshot.tflDataStaleWarning == nil)
     }
 
     @Test func directoryRequestUsesCanonicalURLAndBypassesCachedResponses() throws {

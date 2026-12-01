@@ -114,21 +114,6 @@ struct BikePoint: Codable, Identifiable, Equatable, Sendable {
             .max()
     }
 
-    static func staleAvailabilityDataRatio(
-        in bikePoints: [BikePoint],
-        fetchedAt: Date,
-        staleAfter threshold: TimeInterval
-    ) -> Double? {
-        let modifiedDates = bikePoints.compactMap(\.availabilityDataModifiedAt)
-        guard !modifiedDates.isEmpty else { return nil }
-
-        let staleDockCount = modifiedDates.filter {
-            fetchedAt.timeIntervalSince($0) > threshold
-        }.count
-
-        return Double(staleDockCount) / Double(modifiedDates.count)
-    }
-    
     /// Indicates whether this dock has any broken docks
     var hasBrokenDocks: Bool {
         brokenDocks > 0

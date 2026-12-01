@@ -36,8 +36,8 @@ struct HomeView: View {
         NavigationStack {
             ZStack {
                 VStack {
-                    DockFreshnessView()
                     if favoritesService.favorites.isEmpty && favoriteJourneyService.journeys.isEmpty {
+                        DockFreshnessView(dockIDs: [])
                         EmptyFavoritesView(onAddJourney: { isShowingAddJourney = true },
                                            onAddDock: { isShowingAddDock = true })
                     } else {
@@ -46,7 +46,7 @@ struct HomeView: View {
                             allBikePoints: viewModel.allBikePoints,
                             favoriteJourneys: favoriteJourneyService.journeys,
                             showsJourneySection: !isJourneySectionHidden,
-                            lastUpdateTime: viewModel.lastUpdateTime,
+                            checkedAtByID: viewModel.checkedAtByID,
                             tflDataStaleWarning: viewModel.tflDataStaleWarning,
                             onBikePointSelected: onBikePointSelected,
                             onJourneyStarted: onJourneyStarted,
@@ -234,7 +234,7 @@ struct FavoritesListView: View {
     let allBikePoints: [BikePoint]
     let favoriteJourneys: [FavoriteJourney]
     let showsJourneySection: Bool
-    let lastUpdateTime: Date?
+    let checkedAtByID: [String: Date]
     let tflDataStaleWarning: String?
     let onBikePointSelected: ((BikePoint) -> Void)?
     let onJourneyStarted: (() -> Void)?
@@ -360,6 +360,22 @@ struct FavoritesListView: View {
         liveActivityStartAlternativeDockMap
     }
 
+    private func displayedDockIDs(alternatives: [String: [BikePoint]], autoExpanded: Set<String>) -> [String] {
+        var ids = Set(bikePoints.map(\.id))
+        for dock in bikePoints where isNearbyAlternativesExpanded(for: dock.id, autoExpandedDockIds: autoExpanded) {
+            let preview = alternatives[dock.id, default: []].prefix(AlternativeDockSelectionService.favoritePreviewCount)
+            ids.formUnion(preview.map(\.id))
+        }
+        if showsJourneySection {
+            for journey in displayedFavoriteJourneys {
+                let docks = journey.docksOrderedByDistance(from: locationService.location)
+                ids.insert(docks.first.id)
+                ids.insert(docks.second.id)
+            }
+        }
+        return ids.sorted()
+    }
+
     private var visibleAlternativeDockIDs: [String] {
         let visibleIDs = alternativeDockMap.flatMap { dockID, alternatives in
             alternatives.prefix(allAlternativesDock?.id == dockID ? alternatives.count : 3).map(\.id)
@@ -461,6 +477,8 @@ struct FavoritesListView: View {
 
     var body: some View {
         let autoExpandedDockIds = autoExpandedAlternativeDockIds
+        let alternatives = displayedAlternativeDockMap
+        let displayedIDs = displayedDockIDs(alternatives: alternatives, autoExpanded: autoExpandedDockIds)
         List {
             if showsJourneySection && !favoriteJourneys.isEmpty {
                 let bikePointsByID = availableBikePointsByID
@@ -476,7 +494,7 @@ struct FavoritesListView: View {
             }
 
             ForEach(bikePoints, id: \.id) { bikePoint in
-                let alternatives = displayedAlternativeDockMap[bikePoint.id] ?? []
+                let alternatives = alternatives[bikePoint.id] ?? []
                 let previewAlternatives = Array(alternatives.prefix(AlternativeDockSelectionService.favoritePreviewCount))
                 let hasMoreAlternatives = alternatives.count > previewAlternatives.count
                 let liveActivityAlternatives = displayedLiveActivityStartAlternativeDockMap[bikePoint.id] ?? []
@@ -622,6 +640,7 @@ struct FavoritesListView: View {
             .onDelete(perform: removeFavorites)
         }
         .listStyle(.insetGrouped)
+        .safeAreaInset(edge: .top) { DockFreshnessView(dockIDs: displayedIDs) }
         .listSectionSpacing(10)
         .scrollContentBackground(.hidden)
         .sheet(item: $allAlternativesDock, onDismiss: { showsOtherNearbyDocks = false }) { dock in
@@ -678,7 +697,8 @@ struct FavoritesListView: View {
                         .padding(.horizontal)
                         .padding(.top, 6)
                 }
-                if let lastUpdate = lastUpdateTime {
+                if displayedIDs.allSatisfy({ checkedAtByID[$0] != nil }),
+                   let lastUpdate = displayedIDs.compactMap({ checkedAtByID[$0] }).min() {
                     HStack {
                         Spacer()
                         HStack(spacing: 4) {

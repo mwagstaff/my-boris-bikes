@@ -321,7 +321,7 @@ class LiveActivityService: ObservableObject {
 
     private func activeJourneyActivitySummary() -> ActiveJourneyActivitySummary? {
         let activityCandidates = Array(activeActivities.values) +
-            Activity<DockActivityAttributes>.activities.filter { isTrackableActivityState($0.activityState) }
+            trackingActivities.filter { isTrackableActivityState($0.activityState) }
 
         for activity in activityCandidates {
             let state = activity.content.state
@@ -643,6 +643,7 @@ class LiveActivityService: ObservableObject {
         alternatives: [DockActivityAttributes.AlternativeDock]? = nil,
         attempt: Int = 1
     ) async {
+        guard ReturnJourneyOffer.current(for: activity.id) == nil else { return }
         let tokenString = pushToken.map { String(format: "%02x", $0) }.joined()
         let key = LiveActivityTokenRegistrationKey(
             activityId: activity.id,
@@ -1071,6 +1072,7 @@ class LiveActivityService: ObservableObject {
                 pushType: .token
             )
 
+            dismissPreviousReturnOffer(replacedBy: activity.id)
             activeActivities[dockId] = activity
             staleDates[dockId] = staleDate
             logger.info("Started live activity for dock \(dockId) with stale date: \(staleDate)")
@@ -1152,6 +1154,66 @@ class LiveActivityService: ObservableObject {
         }
     }
 
+    func returnOffer(for dock: DockArrivalMonitoringService.MonitoredDock, scheduledID: String?,
+                     adHocID: String?, arrivedAt: Date) -> ReturnJourneyOffer? {
+        guard scheduledID != nil || adHocID != nil,
+              let activity = activeActivityCandidates().first(where: {
+                  ($0.content.state.resolvedDockId ?? $0.attributes.dockId) == dock.dockId &&
+                  scheduledJourneyPhase(for: $0) == .end &&
+                  $0.attributes.scheduledJourneyId == scheduledID && $0.attributes.adHocJourneyId == adHocID
+              }) else { return nil }
+        let attrs = activity.attributes
+        let origin: ScheduledJourneyDock?
+        if attrs.dockId != dock.dockId, let lat = attrs.latitude, let lon = attrs.longitude {
+            origin = ScheduledJourneyDock(id: attrs.dockId, name: attrs.dockName, latitude: lat, longitude: lon)
+        } else if let id = adHocID {
+            origin = AdHocJourneyService.shared.recentJourneys.first { $0.id == id }?.startDock
+        } else {
+            origin = ScheduledJourneyService.shared.journeys.first { $0.id == scheduledID }?.startDock
+        }
+        guard let origin, origin.id != dock.dockId else { return nil }
+        return ReturnJourneyOffer(activityID: activity.id,
+            pickup: ScheduledJourneyDock(id: dock.dockId, name: dock.dockName, latitude: dock.latitude, longitude: dock.longitude),
+            destination: origin, expiresAt: arrivedAt.addingTimeInterval(30 * 60))
+    }
+
+    func showReturnOffer(_ offer: ReturnJourneyOffer) async {
+        guard let activity = Activity<DockActivityAttributes>.activities.first(where: { $0.id == offer.activityID }) else { return }
+        if activeActivities.values.contains(where: { $0.id != activity.id }) {
+            await offer.dismiss()
+            return
+        }
+        JourneyStore.write(offer, key: ReturnJourneyOffer.storageKey)
+        clearLocallyTrackedActivity(for: offer.pickup.id)
+        cancelObservationTasks(for: activity.attributes.dockId)
+        untrackServerSession(dockId: offer.pickup.id, pushToken: activity.pushToken?.map { String(format: "%02x", $0) }.joined())
+        notifyPrimaryDisplayChanged()
+        var state = DockActivityAttributes.ContentState(standardBikes: 0, eBikes: 0, emptySpaces: 0)
+        state.returnOffer = offer
+        await activity.update(ActivityContent(state: state, staleDate: offer.expiresAt))
+        scheduleReturnDismissal(offer)
+    }
+
+    private var returnDismissalTask: Task<Void, Never>?
+    private func scheduleReturnDismissal(_ offer: ReturnJourneyOffer) {
+        returnDismissalTask?.cancel()
+        returnDismissalTask = Task {
+            do { try await Task.sleep(for: .seconds(max(0, offer.expiresAt.timeIntervalSinceNow))) }
+            catch { return }
+            await offer.dismiss()
+        }
+    }
+
+    private var startingReturn = false
+    func startReturn(activityID: String) async -> Bool {
+        guard !startingReturn, let offer = ReturnJourneyOffer.current(for: activityID),
+              offer.expiresAt > Date(), activeActivities.isEmpty,
+              Activity<DockActivityAttributes>.activities.contains(where: { $0.id == activityID }) else { return false }
+        startingReturn = true
+        defer { startingReturn = false }
+        return await AdHocJourneyService.shared.createAndStart(startDock: offer.pickup, endDock: offer.destination)
+    }
+
     func endLiveActivity(for dockId: String, skipServerUnregister: Bool = false) {
         guard let activity = activeActivities[dockId] else { return }
         if !skipServerUnregister {
@@ -1206,6 +1268,7 @@ class LiveActivityService: ObservableObject {
 
     /// Ends every in-progress journey and notification when holiday mode is enabled.
     func endAllActivitiesAndNotifications(reason: String) async {
+        await JourneyStore.read(ReturnJourneyOffer.self, key: ReturnJourneyOffer.storageKey)?.dismiss()
         let activities = activeActivityCandidates()
         logger.info("Ending \(activities.count) live activities and notifications (\(reason))")
 
@@ -1285,7 +1348,7 @@ class LiveActivityService: ObservableObject {
         selectionBikePointsById.merge(bikePointsById, uniquingKeysWith: { _, latest in latest })
 
         var activitiesById: [String: Activity<DockActivityAttributes>] = activeActivities
-        for activity in Activity<DockActivityAttributes>.activities where isTrackableActivityState(activity.activityState) {
+        for activity in trackingActivities where isTrackableActivityState(activity.activityState) {
             let dockId = activity.content.state.resolvedDockId ?? activity.attributes.dockId
             activitiesById[dockId] = activity
         }
@@ -1383,7 +1446,9 @@ class LiveActivityService: ObservableObject {
                     Date(timeIntervalSince1970: Double($0)).addingTimeInterval(availabilityFreshnessSeconds)
                 }
 
+            guard ReturnJourneyOffer.current(for: activity.id) == nil else { continue }
             await activity.update(ActivityContent(state: updatedState, staleDate: staleDate))
+            guard ReturnJourneyOffer.current(for: activity.id) == nil else { continue }
             if dockId != activeDockId {
                 activeActivities.removeValue(forKey: dockId)
                 staleDates.removeValue(forKey: dockId)
@@ -1422,7 +1487,7 @@ class LiveActivityService: ObservableObject {
         if activeActivities[trimmedDockId] != nil {
             endLiveActivity(for: trimmedDockId, skipServerUnregister: true)
             endedLocally = true
-        } else if let activity = Activity<DockActivityAttributes>.activities.first(where: {
+        } else if let activity = trackingActivities.first(where: {
             $0.attributes.dockId == trimmedDockId && $0.activityState != .dismissed && $0.activityState != .ended
         }) {
             await endActivityInstance(activity, dockId: trimmedDockId, skipServerUnregister: true)
@@ -1698,7 +1763,7 @@ class LiveActivityService: ObservableObject {
             candidates.append(activity)
         }
 
-        for activity in Activity<DockActivityAttributes>.activities where isTrackableActivityState(activity.activityState) {
+        for activity in trackingActivities where isTrackableActivityState(activity.activityState) {
             guard seenActivityIds.insert(activity.id).inserted else { continue }
             candidates.append(activity)
         }
@@ -2120,7 +2185,20 @@ class LiveActivityService: ObservableObject {
         )
     }
 
+    private func dismissPreviousReturnOffer(replacedBy activityID: String) {
+        guard let previous = JourneyStore.read(ReturnJourneyOffer.self, key: ReturnJourneyOffer.storageKey),
+              previous.activityID != activityID else { return }
+        Task { await previous.dismiss() }
+    }
+
+    private var trackingActivities: [Activity<DockActivityAttributes>] {
+        Activity<DockActivityAttributes>.activities.filter { ReturnJourneyOffer.current(for: $0.id) == nil }
+    }
+
     private func handleObservedActivity(_ activity: Activity<DockActivityAttributes>) async {
+        guard isTrackableActivityState(activity.activityState),
+              ReturnJourneyOffer.current(for: activity.id) == nil else { return }
+        dismissPreviousReturnOffer(replacedBy: activity.id)
         let dockId = activity.content.state.resolvedDockId ?? activity.attributes.dockId
         activeActivities[dockId] = activity
         staleDates[dockId] = activity.content.staleDate
@@ -2298,7 +2376,7 @@ class LiveActivityService: ObservableObject {
     }
 
     func handleDeviceTokenRegistration() async {
-        let runningActivities = Activity<DockActivityAttributes>.activities
+        let runningActivities = trackingActivities
 
         for activity in runningActivities where isTrackableActivityState(activity.activityState) {
             guard let pushToken = activity.pushToken else { continue }
@@ -2423,7 +2501,10 @@ class LiveActivityService: ObservableObject {
 
     /// Restore activities that may still be running from a previous app session
     func restoreActivities() {
-        let runningActivities = Activity<DockActivityAttributes>.activities
+        for activity in Activity<DockActivityAttributes>.activities {
+            if let offer = ReturnJourneyOffer.current(for: activity.id) { scheduleReturnDismissal(offer) }
+        }
+        let runningActivities = trackingActivities
         let runningDockIds = Set(runningActivities.map { $0.content.state.resolvedDockId ?? $0.attributes.dockId })
         let activeAdHocJourneyIds = Set(runningActivities.compactMap(\.attributes.adHocJourneyId))
         AdHocJourneyService.shared.reconcileActivePhases(activeJourneyIds: activeAdHocJourneyIds)
@@ -2610,7 +2691,7 @@ class LiveActivityService: ObservableObject {
             body["activeJourneyPhase"] = currentState.activeJourneyPhase
             body["rideStartedAtEpochSeconds"] = currentState.rideStartedAtEpochSeconds
             let attributes = activeActivities[dockId]?.attributes
-                ?? Activity<DockActivityAttributes>.activities.first { $0.attributes.dockId == dockId }?.attributes
+                ?? trackingActivities.first { $0.attributes.dockId == dockId }?.attributes
             body["destinationDockId"] = currentState.destinationAvailability?.id ?? attributes?.destinationDockId
             body["destinationDockName"] = currentState.destinationAvailability?.name ?? attributes?.destinationDockName
             if let progress = currentState.journeyProgress,
@@ -2808,7 +2889,7 @@ class LiveActivityService: ObservableObject {
             body["activeJourneyPhase"] = currentState.activeJourneyPhase
             body["rideStartedAtEpochSeconds"] = currentState.rideStartedAtEpochSeconds
             let attributes = activeActivities[dockId]?.attributes
-                ?? Activity<DockActivityAttributes>.activities.first { $0.attributes.dockId == dockId }?.attributes
+                ?? trackingActivities.first { $0.attributes.dockId == dockId }?.attributes
             body["destinationDockId"] = currentState.destinationAvailability?.id ?? attributes?.destinationDockId
             body["destinationDockName"] = currentState.destinationAvailability?.name ?? attributes?.destinationDockName
             if let progress = currentState.journeyProgress,

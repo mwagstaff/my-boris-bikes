@@ -382,6 +382,7 @@ final class DockArrivalMonitoringService: NSObject {
         let scheduledJourneyId: String?
         let adHocJourneyId: String?
         let liveActivityPushToken: String?
+        var returnOffer: ReturnJourneyOffer?
     }
 
     private enum TrackingMode: Equatable {
@@ -875,8 +876,12 @@ final class DockArrivalMonitoringService: NSObject {
     @MainActor
     func retryPendingArrivalDeliveryIfNeeded() async {
         for event in loadPendingArrivals() {
-            stopMonitoring(for: event.dock.dockId, reason: "pending_arrival_reconciliation")
-            await MainActor.run {
+            if let offer = event.returnOffer {
+                if ReturnJourneyOffer.current(for: offer.activityID) == nil {
+                    await LiveActivityService.shared.showReturnOffer(offer)
+                }
+            } else {
+                stopMonitoring(for: event.dock.dockId, reason: "pending_arrival_reconciliation")
                 LiveActivityService.shared.endLiveActivity(
                     for: event.dock.dockId,
                     skipServerUnregister: true
@@ -903,7 +908,7 @@ final class DockArrivalMonitoringService: NSObject {
     }
 
     func hasPendingArrival(for dockId: String) -> Bool {
-        loadPendingArrivals().contains { $0.dock.dockId == dockId }
+        loadPendingArrivals().contains { $0.dock.dockId == dockId && $0.returnOffer == nil }
     }
 
     private func startMonitoringIfPossible(preserveArrivalEvidence: Bool = false) {
@@ -1472,6 +1477,7 @@ final class DockArrivalMonitoringService: NSObject {
     }
 
     @discardableResult
+    @MainActor
     private func notifyServerOfArrival(for dock: MonitoredDock, at timestamp: Date = Date()) async -> Bool {
         if scheduledJourneyPhase == .start,
            let scheduledDestinationDock,
@@ -1493,16 +1499,18 @@ final class DockArrivalMonitoringService: NSObject {
 
         let completedScheduledJourneyId = scheduledJourneyPhase == .end ? scheduledJourneyId : nil
         let completedAdHocJourneyId = scheduledJourneyPhase == .end ? adHocJourneyId : nil
-        let liveActivityPushToken = await MainActor.run {
-            LiveActivityService.shared.pushTokenForArrival(for: dock.dockId)
-        }
+        let liveActivity = LiveActivityService.shared
+        let liveActivityPushToken = liveActivity.pushTokenForArrival(for: dock.dockId)
+        let offer = liveActivity.returnOffer(for: dock, scheduledID: completedScheduledJourneyId,
+                                             adHocID: completedAdHocJourneyId, arrivedAt: timestamp)
         let event = PendingArrivalEvent(
             eventId: UUID().uuidString,
             dock: dock,
-            createdAt: Date(),
+            createdAt: timestamp,
             scheduledJourneyId: completedScheduledJourneyId,
             adHocJourneyId: completedAdHocJourneyId,
-            liveActivityPushToken: liveActivityPushToken
+            liveActivityPushToken: liveActivityPushToken,
+            returnOffer: offer
         )
         persistPendingArrival(event)
         logLocationEvent(
@@ -1515,14 +1523,16 @@ final class DockArrivalMonitoringService: NSObject {
         // Local completion must not depend on a network round trip. The durable
         // event above is retried until the server acknowledges the same event ID.
         stopMonitoring(reason: "arrival_confirmed_locally")
-        await MainActor.run {
-            LiveActivityService.shared.endLiveActivity(for: dock.dockId, skipServerUnregister: true)
+        if let offer {
+            await liveActivity.showReturnOffer(offer)
+        } else {
+            liveActivity.endLiveActivity(for: dock.dockId, skipServerUnregister: true)
         }
         if let completedScheduledJourneyId {
             await ScheduledJourneyService.shared.complete(journeyId: completedScheduledJourneyId)
         }
         if let completedAdHocJourneyId {
-            await AdHocJourneyService.shared.complete(journeyId: completedAdHocJourneyId)
+            AdHocJourneyService.shared.complete(journeyId: completedAdHocJourneyId)
         }
         AnalyticsService.shared.track(
             action: .liveActivityEnd,
@@ -1558,6 +1568,10 @@ final class DockArrivalMonitoringService: NSObject {
             "deviceToken": deviceToken,
             "buildType": PushEnvironment.buildType,
         ]
+        if let offer = event.returnOffer {
+            body["returnOfferExpiresAt"] = Int(offer.expiresAt.timeIntervalSince1970)
+            body["completedJourneyId"] = event.adHocJourneyId ?? event.scheduledJourneyId
+        }
         if let liveActivityPushToken = event.liveActivityPushToken {
             body["pushToken"] = liveActivityPushToken
         }

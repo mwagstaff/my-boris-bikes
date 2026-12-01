@@ -12,6 +12,7 @@ import WidgetKit
 struct BikeSpot_LondonApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
+    @State private var returnFailed = false
     @State private var selectedTab = 0
     @State private var selectedDockId: String?
     @State private var startingScreenResetPolicy = StartingScreenResetPolicy()
@@ -45,6 +46,11 @@ struct BikeSpot_LondonApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(selectedTab: $selectedTab, selectedDockId: $selectedDockId)
+                .alert("Couldn’t start the return journey", isPresented: $returnFailed) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text("You can start a ride from Journeys.")
+                }
                 .onOpenURL { url in
                     handleDeepLink(url)
                 }
@@ -94,6 +100,11 @@ struct BikeSpot_LondonApp: App {
         }
 
         switch url.host {
+        case "return-journey":
+            startingScreenResetPolicy.explicitNavigation()
+            selectedDockId = nil
+            selectedTab = 2
+            Task { returnFailed = !(await LiveActivityService.shared.startReturn(activityID: url.lastPathComponent)) }
         case "app":
             break
         case "favorites":

@@ -159,6 +159,7 @@
 				Models/JourneyComplicationModels.swift,
 				Models/JourneyDataSource.swift,
 				Models/LiveActivityModels.swift,
+				Models/ScheduledJourney.swift,
 				Models/SiriAvailability.swift,
 				Models/WidgetModels.swift,
 			);

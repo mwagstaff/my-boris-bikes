@@ -25,7 +25,6 @@ final class DockFreshnessUITests: XCTestCase {
             return false
         }
         app.launch()
-        app.tap()
         XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["Getting latest data…"].waitForExistence(timeout: 5))
         attach("Favourites refreshing", app: app)

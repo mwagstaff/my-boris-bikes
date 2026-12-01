@@ -5,6 +5,7 @@
 //  Shared between the main app and widget extension for Live Activity support
 //
 
+import AppIntents
 import ActivityKit
 import Foundation
 
@@ -49,6 +50,42 @@ enum LiveActivityDockNames {
                 ?? officialName?.nilIfBlank ?? destination.name
         }
         return destination
+    }
+}
+
+struct ReturnJourneyOffer: Codable, Hashable {
+    let activityID: String
+    let pickup: ScheduledJourneyDock
+    let destination: ScheduledJourneyDock
+    let expiresAt: Date
+
+    static let storageKey = "arrivalReturnJourney"
+    static func current(for activityID: String) -> Self? {
+        let saved = JourneyStore.read(Self.self, key: storageKey)
+        return saved?.activityID == activityID ? saved : nil
+    }
+
+    @MainActor
+    func dismiss() async {
+        if let activity = Activity<DockActivityAttributes>.activities.first(where: { $0.id == activityID }) {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+        if Self.current(for: activityID) != nil {
+            JourneyStore.defaults.removeObject(forKey: Self.storageKey)
+        }
+    }
+}
+
+struct CloseReturnJourneyIntent: LiveActivityIntent {
+    static var isDiscoverable: Bool { false }
+    static var title: LocalizedStringResource = "Close journey"
+    @Parameter(title: "Activity") var activityID: String
+    init() {}
+    init(activityID: String) { self.activityID = activityID }
+
+    func perform() async throws -> some IntentResult {
+        await ReturnJourneyOffer.current(for: activityID)?.dismiss()
+        return .result()
     }
 }
 
@@ -109,6 +146,7 @@ struct DockActivityAttributes: ActivityAttributes {
         let activeJourneyPhase: String?
         let primaryDisplay: String?
         var destinationAvailability: JourneyDestinationAvailability?
+        var returnOffer: ReturnJourneyOffer?
         var journeyProgress: JourneyProgress?
         var journeyActivityContext: JourneyActivityContext?
         /// Actual bike collection time, distinct from the pickup activity's start time.
@@ -162,6 +200,7 @@ struct DockActivityAttributes: ActivityAttributes {
             activeJourneyPhase = try container.decodeIfPresent(String.self, forKey: .activeJourneyPhase)
             primaryDisplay = try container.decodeIfPresent(String.self, forKey: .primaryDisplay)
             destinationAvailability = try container.decodeIfPresent(JourneyDestinationAvailability.self, forKey: .destinationAvailability)
+            returnOffer = try container.decodeIfPresent(ReturnJourneyOffer.self, forKey: .returnOffer)
             journeyProgress = try container.decodeIfPresent(JourneyProgress.self, forKey: .journeyProgress)
             journeyActivityContext = try container.decodeIfPresent(JourneyActivityContext.self, forKey: .journeyActivityContext)
             rideStartedAtEpochSeconds = try container.decodeIfPresent(Double.self, forKey: .rideStartedAtEpochSeconds)
